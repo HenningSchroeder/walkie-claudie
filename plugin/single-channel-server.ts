@@ -44,6 +44,18 @@
  *   GET /status -- bearer-key authenticated HTML: mode, queue depth, last
  *     turns (model/tokens/cost from each claude -p result), git log/status
  *     of the workdir. Debugging aid for the operator, not phone-facing.
+ *
+ * Photo attachment (/say accepts an optional `image`): the sender can attach
+ * one photo (camera or gallery, picked on the phone) to a message. The image
+ * never goes into the prompt as a data URI or multimodal content block --
+ * instead it's written to a file under WORKDIR/inbox/ and the prompt text
+ * just points `claude -p` at the path, which it reads with its own ordinary
+ * Read tool (the same mechanism this sandboxed session already uses for
+ * every other file in its workspace -- no new capability, no new attack
+ * surface). Validated server-side: JPEG/PNG only, capped at 8 MiB decoded,
+ * and `id` (which becomes part of the filename) is restricted to
+ * `[A-Za-z0-9_-]+` before it ever touches a path, even though the Android
+ * client only ever sends a UUID -- defense in depth, not trust in the client.
  */
 
 import { randomBytes, timingSafeEqual } from 'crypto'
@@ -60,6 +72,11 @@ const POLL_MS = 25_000
 
 mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 })
 const KEY_FILE = join(STATE_DIR, 'key')
+
+// Photo attachment: see the big comment above for why files-on-disk, not a multimodal content block.
+const INBOX_DIR = join(WORKDIR, 'inbox')
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024
+const IMAGE_EXT: Record<string, string> = { 'image/jpeg': 'jpg', 'image/png': 'png' }
 let key: string
 try {
   key = readFileSync(KEY_FILE, 'utf8').trim()
@@ -85,7 +102,7 @@ type Turn = {
   id: string; ts: string; ok: boolean
   model?: string; costUsd?: number
   inputTokens?: number; outputTokens?: number; cacheReadTokens?: number
-  durationMs?: number; vaultChanged?: boolean; error?: string
+  durationMs?: number; vaultChanged?: boolean; error?: string; hadImage?: boolean
 }
 const TURNS_FILE = join(STATE_DIR, 'turns.json')
 let turns: Turn[] = []
@@ -142,7 +159,7 @@ const SYSTEM_PROMPT = [
 
 const json = (body: unknown, status = 200) => Response.json(body, { status })
 const seen = new Set<string>()
-const queue: { id: string; text: string }[] = []
+const queue: { id: string; text: string; imagePath?: string }[] = []
 let processing = false
 
 const VAULT_ENABLED = process.env.WALKIE_VAULT_SYNC === '1'
@@ -190,7 +207,7 @@ async function processQueue(): Promise<void> {
   if (processing) return
   processing = true
   while (queue.length) {
-    const { id, text } = queue.shift()!
+    const { id, text, imagePath } = queue.shift()!
     const turnStart = Date.now()
     try {
       // 'auto' mode keeps Claude's own risk classifier active (it still blocks
@@ -202,7 +219,9 @@ async function processQueue(): Promise<void> {
       // denied outright with no one to ask.
       const args = ['-p', '--output-format', 'json', '--permission-mode', 'auto', '--append-system-prompt', SYSTEM_PROMPT]
       if (claudeSessionId) args.push('--resume', claudeSessionId)
-      args.push(text)
+      // The image is a file in the sandboxed workspace, not a multimodal content block -- claude -p
+      // reads it with its own Read tool, same as any other file here. See the file-top comment.
+      args.push(imagePath ? `${text}\n\n(The sender attached a photo -- read ${imagePath} with the Read tool before answering.)` : text)
       const proc = Bun.spawn(['claude', ...args], { cwd: WORKDIR, stdout: 'pipe', stderr: 'pipe' })
       const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()])
       const exitCode = await proc.exited
@@ -221,7 +240,7 @@ async function processQueue(): Promise<void> {
       const modelKey = Object.keys(result.modelUsage ?? {})[0]
       const mu = modelKey ? result.modelUsage[modelKey] : undefined
       recordTurn({
-        id, ts: r.ts, ok: true, vaultChanged,
+        id, ts: r.ts, ok: true, vaultChanged, hadImage: !!imagePath,
         model: modelKey ?? mu?.canonicalModel, costUsd: result.total_cost_usd,
         inputTokens: mu?.inputTokens ?? result.usage?.input_tokens,
         outputTokens: mu?.outputTokens ?? result.usage?.output_tokens,
@@ -252,7 +271,7 @@ async function statusPage(): Promise<string> {
   ])
   const uptimeS = Math.floor((Date.now() - START_TIME) / 1000)
   const rows = turns.slice().reverse().map(t => `<tr>
-    <td>${escapeHtml(t.ts)}</td><td>${t.ok ? '✔' : '✘'}</td>
+    <td>${escapeHtml(t.ts)}</td><td>${t.ok ? '✔' : '✘'}</td><td>${t.hadImage ? '📷' : '-'}</td>
     <td>${escapeHtml(t.model ?? '-')}</td>
     <td>${t.inputTokens ?? '-'}/${t.outputTokens ?? '-'}${t.cacheReadTokens ? ` (+${t.cacheReadTokens} cached)` : ''}</td>
     <td>${t.costUsd != null ? '$' + t.costUsd.toFixed(4) : '-'}</td>
@@ -269,8 +288,8 @@ pre{background:#f7f7f7;padding:.6rem;overflow-x:auto}h2{margin-top:2rem}</style>
 queue: ${queue.length} ${processing ? '(processing)' : '(idle)'} &middot;
 claude session: ${claudeSessionId ? escapeHtml(claudeSessionId) : '(none yet)'}</p>
 <h2>Recent turns</h2>
-<table><tr><th>ts</th><th>ok</th><th>model</th><th>tokens in/out</th><th>cost</th><th>duration</th><th>vault changed</th><th>error</th></tr>
-${rows || '<tr><td colspan="8">none yet</td></tr>'}</table>
+<table><tr><th>ts</th><th>ok</th><th>photo</th><th>model</th><th>tokens in/out</th><th>cost</th><th>duration</th><th>vault changed</th><th>error</th></tr>
+${rows || '<tr><td colspan="9">none yet</td></tr>'}</table>
 <h2>Workdir (${escapeHtml(WORKDIR)})</h2>
 <p>git status: ${status.out.trim() ? `<pre>${escapeHtml(status.out)}</pre>` : 'clean'}</p>
 <p>recent commits:</p><pre>${escapeHtml(log.out || '(no commits / no git history)')}</pre>
@@ -301,14 +320,33 @@ async function handle(req: Request, ip: string): Promise<Response> {
   if (req.method === 'GET' && url.pathname === '/hello') return json({ name: NAME, port: PORT })
 
   if (req.method === 'POST' && url.pathname === '/say') {
-    const body = await req.json().catch(() => null) as { id?: unknown; text?: unknown } | null
+    const body = await req.json().catch(() => null) as
+      { id?: unknown; text?: unknown; image?: { mime?: unknown; data?: unknown } } | null
     const id = body?.id, text = body?.text
-    if (typeof id !== 'string' || !id || id.length > 64 || typeof text !== 'string' || !text.trim() || text.length > 4000)
+    if (typeof id !== 'string' || !id || id.length > 64 || !/^[A-Za-z0-9_-]+$/.test(id) ||
+        typeof text !== 'string' || !text.trim() || text.length > 4000)
       return json({ error: 'need {id, text}' }, 400)
+
+    let imagePath: string | undefined
+    const image = body?.image
+    if (image != null) {
+      const mime = image.mime, data = image.data
+      if (typeof mime !== 'string' || !(mime in IMAGE_EXT) || typeof data !== 'string')
+        return json({ error: 'image must be {mime: "image/jpeg"|"image/png", data: base64}' }, 400)
+      let bytes: Buffer
+      try { bytes = Buffer.from(data, 'base64') } catch { return json({ error: 'bad base64 image data' }, 400) }
+      if (bytes.length === 0 || bytes.length > MAX_IMAGE_BYTES)
+        return json({ error: `image must be 1..${MAX_IMAGE_BYTES} bytes decoded` }, 400)
+      mkdirSync(INBOX_DIR, { recursive: true })
+      const rel = `inbox/${id}.${IMAGE_EXT[mime]}`
+      writeFileSync(join(WORKDIR, rel), bytes, { mode: 0o600 })
+      imagePath = rel
+    }
+
     if (!seen.has(id)) {
       seen.add(id)
       if (seen.size > 1000) seen.delete(seen.values().next().value!)
-      queue.push({ id, text })
+      queue.push({ id, text, imagePath })
       void processQueue()
     }
     return json({ ok: true })
