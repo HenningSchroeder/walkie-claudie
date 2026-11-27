@@ -5,8 +5,11 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.pm.PackageManager
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
+import android.provider.MediaStore
 import android.provider.Settings
 import android.text.SpannableStringBuilder
 import android.text.Spanned
@@ -18,10 +21,17 @@ import android.view.View
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
+import java.io.ByteArrayOutputStream
 import kotlin.concurrent.thread
 
 private const val TODO_OPEN = "todo_open"
 private const val A11Y_ASKED = "a11y_asked"
+private const val REQUEST_ATTACH_CAMERA = 701
+private const val REQUEST_ATTACH_GALLERY = 702
+// Long edge of the image actually sent, after downscaling: plenty for Claude to read a photo's
+// content, far smaller than a modern camera's native resolution over the LAN round trip.
+private const val ATTACH_MAX_EDGE = 1568
 
 /** Status, usage, open items and conversation on LCDs; [settings][on/off][talk] keys. Talking happens via WalkieService. */
 class MainActivity : Activity() {
@@ -179,6 +189,7 @@ class MainActivity : Activity() {
             }
         }
         body.key(power)
+        body.key(key(R.string.attach) { onAttachPressed() }.apply { icon(PixelIcon.CAMERA, R.string.attach) })
         body.key(key(R.string.talk) {
             startForegroundService(Intent(this, WalkieService::class.java).setAction(WalkieService.TALK))
         }.apply { icon(PixelIcon.MIC, R.string.talk) })
@@ -209,12 +220,14 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         Talk.onChange = ::render
+        Attach.onChange = ::render
         render()
     }
 
     override fun onPause() {
         super.onPause()
         Talk.onChange = null
+        Attach.onChange = null
     }
 
     private fun openChannels() {
@@ -231,6 +244,78 @@ class MainActivity : Activity() {
     private fun closeChannels() {
         picking = false
         render()
+    }
+
+    // --- photo attachment: camera or gallery, held by Attach until the next voice message sends it ---
+
+    /** Tap: pick a source (camera/gallery) with nothing pending, or offer to remove what's already attached. */
+    private fun onAttachPressed() {
+        if (Attach.pending != null) {
+            AlertDialog.Builder(this).setTitle(R.string.attach_remove_title)
+                .setPositiveButton(R.string.attach_remove) { _, _ -> Attach.pending = null }
+                .setNegativeButton(R.string.later, null)
+                .show()
+            return
+        }
+        AlertDialog.Builder(this).setTitle(R.string.attach_title)
+            .setItems(arrayOf(getString(R.string.attach_camera), getString(R.string.attach_gallery))) { _, which ->
+                if (which == 0) {
+                    // No FileProvider/CAMERA permission: the system camera app owns the capture and hands
+                    // back a small preview bitmap via the "data" extra -- plenty for Claude to look at, and
+                    // avoids the provider/authority setup a full-resolution capture would need. Deliberate
+                    // trade-off, not an oversight -- see the commit message/PR.
+                    val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+                    @Suppress("DEPRECATION") if (intent.resolveActivity(packageManager) != null) startActivityForResult(intent, REQUEST_ATTACH_CAMERA)
+                } else {
+                    @Suppress("DEPRECATION") startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).setType("image/*"), REQUEST_ATTACH_GALLERY)
+                }
+            }
+            .show()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION") super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK) return
+        when (requestCode) {
+            REQUEST_ATTACH_CAMERA -> {
+                @Suppress("DEPRECATION") val bmp = data?.extras?.get("data") as? Bitmap
+                if (bmp != null) attachBitmap(bmp) else Toast.makeText(this, R.string.attach_failed, Toast.LENGTH_SHORT).show()
+            }
+            REQUEST_ATTACH_GALLERY -> {
+                val uri = data?.data
+                val bmp = uri?.let { decodeSampledBitmap(it, ATTACH_MAX_EDGE) }
+                if (bmp != null) attachBitmap(bmp) else Toast.makeText(this, R.string.attach_failed, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    /** Downscales (if needed) and JPEG-compresses, then hands it to [Attach] for WalkieService to pick up next send. */
+    private fun attachBitmap(bitmap: Bitmap) {
+        val longEdge = maxOf(bitmap.width, bitmap.height)
+        val scaled = if (longEdge <= ATTACH_MAX_EDGE) bitmap else {
+            val f = ATTACH_MAX_EDGE.toFloat() / longEdge
+            Bitmap.createScaledBitmap(bitmap, (bitmap.width * f).toInt().coerceAtLeast(1), (bitmap.height * f).toInt().coerceAtLeast(1), true)
+        }
+        val out = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
+        Attach.pending = Attach.Pending("image/jpeg", android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP))
+        Toast.makeText(this, R.string.attach_added, Toast.LENGTH_SHORT).show()
+    }
+
+    /** Decodes a content Uri at roughly [maxEdge] resolution without first loading it at full size (a modern
+     * phone's gallery photo can be 4000px+ on a side; decoding that fully before scaling risks OOM). */
+    private fun decodeSampledBitmap(uri: Uri, maxEdge: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching { contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) } }.getOrNull()
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        // Cheap power-of-two subsampling down to roughly maxEdge on the long side, just for memory safety
+        // decoding a large gallery photo -- attachBitmap's own float-precision scale does the exact resize after.
+        val longEdge = maxOf(bounds.outWidth, bounds.outHeight)
+        var sample = 1
+        while (longEdge / (sample * 2) >= maxEdge) sample *= 2
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        return runCatching { contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) } }.getOrNull()
     }
 
     /** One row per channel seen so far: the current one marked, closed ones dimmed and not pickable. */
@@ -336,6 +421,7 @@ class MainActivity : Activity() {
         val sys = listOfNotNull(
             getString(R.string.lost).takeIf { offline },
             Talk.statusDetail.ifEmpty { null },
+            getString(R.string.attach_pending).takeIf { Attach.pending != null },
         )
         for (s in sys) sb.para(talk, "", s, AbsoluteSizeSpan(Ui.S.toInt(), true), ForegroundColorSpan(Ui.INK.alpha(0.55f)), gap = gap)
         sb.append("█")

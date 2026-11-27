@@ -233,6 +233,18 @@ class PixelIcon(ctx: Context, val rows: List<String>, color: Int, cell: Float) :
             "###......###",
             "##........##",
         )
+        val CAMERA = listOf( // a body with a viewfinder bump and a centred lens ring; untested on a real phone screen, unlike the hand-tuned icons above
+            "..####......",
+            ".######.....",
+            "############",
+            "##........##",
+            "##.######.##",
+            "##.#....#.##",
+            "##.#....#.##",
+            "##.######.##",
+            "##........##",
+            "############",
+        )
     }
 }
 

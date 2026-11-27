@@ -81,6 +81,10 @@ class WalkieService : Service() {
     private lateinit var key: String
     @Volatile private var running = true
     private val outbox = LinkedBlockingQueue<Talk.Line>()
+    // Captured from Attach at send() time, keyed by the Talk.Line id it rides with; sendLoop() attaches
+    // it to that line's /say body and only removes it once the POST actually succeeds (a retry after a
+    // network blip must still carry the same photo, not silently drop it).
+    private val pendingImages = java.util.concurrent.ConcurrentHashMap<String, Attach.Pending>()
 
     private lateinit var tts: TextToSpeech
     private lateinit var sounds: SoundPool // radio beeps from tools/sounds.py, on the media stream (earphones)
@@ -481,6 +485,7 @@ class WalkieService : Service() {
 
     private fun send(text: String) {
         val line = Talk.Line(UUID.randomUUID().toString(), text, Talk.State.SENDING)
+        Attach.pending?.let { pendingImages[line.id] = it; Attach.pending = null } // one shot: this message only
         Talk.lines.add(line)
         Talk.changed()
         beep(R.raw.sent)
@@ -516,7 +521,10 @@ class WalkieService : Service() {
             var firstFailure = 0L
             while (running) {
                 try {
-                    http("POST", "/say", JSONObject().put("id", line.id).put("text", line.text).toString())
+                    val body = JSONObject().put("id", line.id).put("text", line.text)
+                    pendingImages[line.id]?.let { body.put("image", JSONObject().put("mime", it.mime).put("data", it.base64)) }
+                    http("POST", "/say", body.toString())
+                    pendingImages.remove(line.id)
                     main.post {
                         if (line.state == Talk.State.SENDING) line.state = Talk.State.RECEIVED
                         Talk.changed()

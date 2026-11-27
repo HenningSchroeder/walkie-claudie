@@ -110,4 +110,13 @@
     <string name="a11y_guide">음량 ▼ 길게(말하기)와 음량 ▲ 길게(독백)는 Walkie-Claudie 접근성을 켜야 됩니다. 안드로이드는 음량 버튼 입력을 접근성으로만 다른 앱에 넘겨주기 때문입니다. 음량 버튼만 보고, 화면 내용은 읽지 않습니다.\n\n켜는 법\n1. 아래 [접근성]\n2. 설치된 앱 › Walkie-Claudie (폰에 따라 \'다운로드한 앱\'·\'설치된 서비스\' 등 이름이 다를 수 있습니다)\n3. 스위치 켜기 › 허용 (\'전체 제어\' 경고는 모든 접근성 앱에 뜨는 공통 문구입니다)\n\n스위치가 회색이거나 \'제한된 설정\' 창이 뜨면 (안드로이드 13 이상, 스토어 밖에서 설치한 앱)\n1. 아래 [앱 정보] › 오른쪽 위 ⋮ › 제한된 설정 허용\n2. 다시 [접근성]에서 켜기\n\n음량 버튼을 안 쓰면 [나중에]. 떠 있는 버튼·이어폰 버튼은 접근성 없이도 됩니다.</string>
     <string name="a11y_off">접근성 꺼짐</string>
     <string name="a11y_off_sub">음량 버튼은 접근성을 켜야 됩니다</string>
+    <string name="attach">사진</string>
+    <string name="attach_title">사진 첨부</string>
+    <string name="attach_camera">카메라</string>
+    <string name="attach_gallery">갤러리</string>
+    <string name="attach_remove_title">첨부한 사진을 지울까요?</string>
+    <string name="attach_remove">지우기</string>
+    <string name="attach_added">사진 첨부됨 — 메시지를 말하세요</string>
+    <string name="attach_pending">📷 사진 첨부됨, 아직 안 보냄</string>
+    <string name="attach_failed">사진을 읽지 못했습니다</string>
 </resources>
