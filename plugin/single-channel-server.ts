@@ -52,10 +52,13 @@
  * just points `claude -p` at the path, which it reads with its own ordinary
  * Read tool (the same mechanism this sandboxed session already uses for
  * every other file in its workspace -- no new capability, no new attack
- * surface). Validated server-side: JPEG/PNG only, capped at 8 MiB decoded,
- * and `id` (which becomes part of the filename) is restricted to
- * `[A-Za-z0-9_-]+` before it ever touches a path, even though the Android
- * client only ever sends a UUID -- defense in depth, not trust in the client.
+ * surface). Validated server-side, trusting nothing the client claims: JPEG/PNG
+ * only by actual magic bytes (not just the asserted mime -- a client could
+ * otherwise send a JPEG labelled image/png and get it written out with a
+ * .png extension), capped at 8 MiB decoded, and `id` (which becomes part of
+ * the filename) is restricted to `[A-Za-z0-9_-]+` before it ever touches a
+ * path, even though the Android client only ever sends a UUID -- defense in
+ * depth, not trust in the client.
  */
 
 import { randomBytes, timingSafeEqual } from 'crypto'
@@ -77,6 +80,17 @@ const KEY_FILE = join(STATE_DIR, 'key')
 const INBOX_DIR = join(WORKDIR, 'inbox')
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024
 const IMAGE_EXT: Record<string, string> = { 'image/jpeg': 'jpg', 'image/png': 'png' }
+
+/** The claimed mime is client-supplied and not trusted -- check the actual magic bytes match before
+ * writing anything with that extension. JPEG: FF D8 FF. PNG: the 8-byte signature 89 50 4E 47 0D 0A 1A 0A. */
+function magicBytesMatch(mime: string, bytes: Buffer): boolean {
+  if (mime === 'image/jpeg') return bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff
+  if (mime === 'image/png') {
+    const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    return bytes.length >= sig.length && sig.every((b, i) => bytes[i] === b)
+  }
+  return false
+}
 let key: string
 try {
   key = readFileSync(KEY_FILE, 'utf8').trim()
@@ -337,6 +351,8 @@ async function handle(req: Request, ip: string): Promise<Response> {
       try { bytes = Buffer.from(data, 'base64') } catch { return json({ error: 'bad base64 image data' }, 400) }
       if (bytes.length === 0 || bytes.length > MAX_IMAGE_BYTES)
         return json({ error: `image must be 1..${MAX_IMAGE_BYTES} bytes decoded` }, 400)
+      if (!magicBytesMatch(mime, bytes))
+        return json({ error: 'image bytes do not match the claimed mime type' }, 400)
       mkdirSync(INBOX_DIR, { recursive: true })
       const rel = `inbox/${id}.${IMAGE_EXT[mime]}`
       writeFileSync(join(WORKDIR, rel), bytes, { mode: 0o600 })
